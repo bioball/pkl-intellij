@@ -24,6 +24,9 @@ import com.intellij.openapi.components.PathMacroManager
 import com.intellij.openapi.components.Service
 import com.intellij.openapi.components.service
 import com.intellij.openapi.diagnostic.thisLogger
+import com.intellij.openapi.extensions.ExtensionPointListener
+import com.intellij.openapi.extensions.PluginDescriptor
+import com.intellij.openapi.progress.ProcessCanceledException
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.project.getProjectCacheFileName
 import com.intellij.openapi.util.SimpleModificationTracker
@@ -95,7 +98,14 @@ class PklExternalReaderService(private val project: Project) : Disposable {
     cacheDir.createParentDirectories()
   }
 
-  private data class ReaderKey(val scheme: String, val reader: ExternalReader)
+  /** Where a scheme's modules come from. */
+  private sealed class ReaderSource {
+    data class Process(val reader: ExternalReader) : ReaderSource()
+
+    data class Provided(val provider: PklExternalReaderProvider) : ReaderSource()
+  }
+
+  private data class ReaderKey(val scheme: String, val source: ReaderSource)
 
   /** Reader states, by reader configuration and scheme. */
   private val states: MutableMap<ReaderKey, ReaderState> = ConcurrentHashMap()
@@ -136,6 +146,24 @@ class PklExternalReaderService(private val project: Project) : Disposable {
   @Volatile private var lastReaderConfig: ReaderConfig = currentReaderConfig()
 
   init {
+    PklExternalReaderProvider.EP_NAME.addExtensionPointListener(
+      object : ExtensionPointListener<PklExternalReaderProvider> {
+        override fun extensionAdded(
+          extension: PklExternalReaderProvider,
+          pluginDescriptor: PluginDescriptor,
+        ) {
+          invalidateProvidedReaders()
+        }
+
+        override fun extensionRemoved(
+          extension: PklExternalReaderProvider,
+          pluginDescriptor: PluginDescriptor,
+        ) {
+          discardStates { (it.source as? ReaderSource.Provided)?.provider === extension }
+        }
+      },
+      this,
+    )
     val connection = project.messageBus.connect(this)
     connection.subscribe(
       PklSettingsComponent.PKL_SETTINGS_CHANGED_TOPIC,
@@ -192,6 +220,35 @@ class PklExternalReaderService(private val project: Project) : Disposable {
     }
   }
 
+  /**
+   * Forgets what was learned from provided readers (for [scheme], or all if `null`): discards their
+   * specs and listings and deletes their cached modules, which are fetched again on demand.
+   *
+   * Providers call this when what they serve has changed. Runs in the background; safe to call from
+   * any thread.
+   */
+  fun invalidateProvidedReaders(scheme: String? = null) {
+    discardStates {
+      it.source is ReaderSource.Provided && (scheme == null || it.scheme == scheme)
+    }
+  }
+
+  private fun discardStates(matches: (ReaderKey) -> Boolean) {
+    doAndRefresh {
+      val discarded = states.keys.filter(matches).mapNotNull { key -> states.remove(key) }
+      for (state in discarded) {
+        statesByDir.remove("${state.id}/${state.scheme}", state)
+        state.close()
+      }
+      WriteAction.computeAndWait<Unit, IOException> {
+        for (state in discarded) {
+          localFs.findFileByNioFile(state.schemeDir)?.delete(this)
+        }
+      }
+      createIdeLevelRoots()
+    }
+  }
+
   /** Deletes the cached modules through the VFS, so that the VFS doesn't hold on to stale files. */
   private fun deleteCachedFiles() {
     WriteAction.computeAndWait<Unit, IOException> {
@@ -218,6 +275,40 @@ class PklExternalReaderService(private val project: Project) : Disposable {
       workingDir()?.let { macros.expandPath(it) },
     )
   }
+
+  /**
+   * Where [scheme]'s modules come from: a configured reader (project-level readers take precedence
+   * over the settings), or else a provider.
+   */
+  private fun sourceFor(scheme: String, context: PklProject?): ReaderSource? {
+    configuredReader(scheme, context)?.let {
+      return ReaderSource.Process(it)
+    }
+    return providerFor(scheme)?.let { ReaderSource.Provided(it) }
+  }
+
+  private fun providerFor(scheme: String): PklExternalReaderProvider? =
+    PklExternalReaderProvider.EP_NAME.extensionList.firstOrNull { scheme in providedSchemes(it) }
+
+  private fun providedSchemes(provider: PklExternalReaderProvider): Set<String> =
+    try {
+      provider.schemes(project)
+    } catch (e: ProcessCanceledException) {
+      throw e
+    } catch (e: Exception) {
+      thisLogger().warn("Reader provider ${provider.javaClass.name} failed to list schemes", e)
+      emptySet()
+    }
+
+  /** The schemes that providers serve. */
+  private fun allProvidedSchemes(): Set<String> =
+    PklExternalReaderProvider.EP_NAME.extensionList.flatMapTo(mutableSetOf()) {
+      providedSchemes(it)
+    }
+
+  /** Tells if any provider serves a scheme. */
+  fun hasProvidedReaders(): Boolean =
+    PklExternalReaderProvider.EP_NAME.extensionList.any { providedSchemes(it).isNotEmpty() }
 
   /** The configured reader for [scheme]; project-level readers take precedence. */
   private fun configuredReader(scheme: String, context: PklProject?): ExternalReader? {
@@ -274,9 +365,15 @@ class PklExternalReaderService(private val project: Project) : Disposable {
   }
 
   private fun stateFor(scheme: String, context: PklProject?): ReaderState? {
-    val reader = configuredReader(scheme, context) ?: return null
-    return states.computeIfAbsent(ReaderKey(scheme, reader)) {
-      ReaderState(scheme, reader, processes, cacheDir).also { statesByDir["${it.id}/$scheme"] = it }
+    val source = sourceFor(scheme, context) ?: return null
+    return states.computeIfAbsent(ReaderKey(scheme, source)) {
+      val backend =
+        when (source) {
+          is ReaderSource.Process -> ProcessBackend(source.reader, processes)
+          is ReaderSource.Provided ->
+            ProvidedBackend(source.provider) { source.provider.create(project, scheme) }
+        }
+      ReaderState(scheme, backend, cacheDir).also { statesByDir["${it.id}/$scheme"] = it }
     }
   }
 
@@ -367,7 +464,7 @@ class PklExternalReaderService(private val project: Project) : Disposable {
 
   /** Tells if there's an external reader for [scheme], as seen from a module in [context]. */
   fun handlesScheme(scheme: String, context: PklProject?): Boolean =
-    configuredReader(scheme, context) != null
+    sourceFor(scheme, context) != null
 
   /** Tells if [scheme]'s reader uses non-hierarchical URIs. May talk to the reader process. */
   fun isOpaqueScheme(scheme: String, context: PklProject?): Boolean =
@@ -456,6 +553,7 @@ class PklExternalReaderService(private val project: Project) : Disposable {
   fun readerSpecs(context: PklProject?): Map<String, ModuleReaderSpec> {
     val schemes = buildSet {
       addAll(project.pklSettings.state.externalModuleReaders.keys)
+      addAll(allProvidedSchemes())
       context?.metadata?.evaluatorSettings?.externalModuleReaders?.keys?.let { addAll(it) }
     }
     return buildMap {
@@ -468,11 +566,11 @@ class PklExternalReaderService(private val project: Project) : Disposable {
   private val executerService = AppExecutorUtil.getAppExecutorService()
 
   /**
-   * Creates the root directories of IDE-level readers. (Project-level readers get theirs on
-   * demand.)
+   * Creates the root directories of IDE-level and provided readers. (Project-level readers get
+   * theirs on demand.)
    */
   private fun createIdeLevelRoots() {
-    for (scheme in project.pklSettings.state.externalModuleReaders.keys) {
+    for (scheme in project.pklSettings.state.externalModuleReaders.keys + allProvidedSchemes()) {
       runCatching { stateFor(scheme, null)?.let { createDirectory(it.schemeDir) } }
     }
   }

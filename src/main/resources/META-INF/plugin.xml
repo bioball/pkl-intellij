@@ -154,6 +154,13 @@
   <depends>org.intellij.intelliLang</depends>
   <depends>org.intellij.plugins.markdown</depends>
 
+  <extensionPoints>
+    <!-- Lets other plugins contribute in-process module readers for a URI scheme. -->
+    <extensionPoint qualifiedName="org.pkl.intellij.externalReaderProvider"
+                    interface="org.pkl.intellij.externalreader.PklExternalReaderProvider"
+                    dynamic="true"/>
+  </extensionPoints>
+
   <extensions defaultExtensionNs="com.intellij">
     <additionalLibraryRootsProvider
         implementation="org.pkl.intellij.packages.PklAdditionalLibraryRootsProvider"/>

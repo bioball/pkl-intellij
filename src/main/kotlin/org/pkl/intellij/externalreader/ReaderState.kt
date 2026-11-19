@@ -32,8 +32,7 @@ import org.pkl.intellij.externalreader.PklExternalReaderService.Companion.OPAQUE
 import org.pkl.intellij.packages.localFs
 import org.pkl.intellij.util.encodePath
 import org.pkl.messaging.PathElement
-import org.pkl.messaging.externalreader.ExternalReader
-import org.pkl.messaging.externalreader.ExternalReaderProcess
+import org.pkl.messaging.externalreader.ExternalModuleResolver
 import org.pkl.messaging.externalreader.ExternalReaderProcessException
 import org.pkl.messaging.externalreader.ModuleReaderSpec
 
@@ -43,22 +42,20 @@ import org.pkl.messaging.externalreader.ModuleReaderSpec
  */
 internal class ReaderState(
   val scheme: String,
-  val reader: ExternalReader,
-  val processes: MutableMap<ExternalReader, ExternalReaderProcess>,
+  private val backend: ReaderBackend,
   cacheDir: Path,
 ) {
-  val id: String = Integer.toHexString(reader.hashCode())
+  val id: String = backend.id
 
   /** `<cacheDir>/<reader id>/<scheme>` */
   val schemeDir: Path = cacheDir.resolve(id).resolve(scheme)
 
   @Volatile private var closed = false
 
-  val process: ExternalReaderProcess
-    get() {
-      if (closed) throw IOException("The external reader for $scheme was invalidated")
-      return processes.computeIfAbsent(reader) { ExternalReaderProcess.of(it) }
-    }
+  private fun resolver(evaluatorId: Long): ExternalModuleResolver {
+    if (closed) throw IOException("The external reader for $scheme was invalidated")
+    return backend.resolver(evaluatorId)
+  }
 
   fun close() {
     closed = true
@@ -84,7 +81,7 @@ internal class ReaderState(
     cachedSpec?.let {
       return it
     }
-    return process.getModuleReaderSpec(scheme)?.also { cachedSpec = it }
+    return backend.spec(scheme)?.also { cachedSpec = it }
   }
 
   fun cachePath(uri: URI): Path {
@@ -118,7 +115,7 @@ internal class ReaderState(
     }
     return try {
       ProgressManager.checkCanceled()
-      process.getModuleResolver(0).listElements(baseUri).also { listings[baseUri] = it }
+      resolver(0).listElements(baseUri).also { listings[baseUri] = it }
     } catch (e: ProcessCanceledException) {
       throw e
     } catch (e: IOException) {
@@ -159,7 +156,7 @@ internal class ReaderState(
       return
     }
     try {
-      val resolved = process.getModuleResolver(1).resolveModule(uri)
+      val resolved = resolver(1).resolveModule(uri)
       val path = cachePath(uri)
       urisByCachePath[path] = uri
       writeToCache(path, resolved)

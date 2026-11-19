@@ -129,7 +129,10 @@ class PklModuleImpl(viewProvider: FileViewProvider) :
 
       override fun getLocationString(): String? {
         // modules from external readers live in a cache dir; show the URI they were read from
-        if (project.pklSettings.state.externalModuleReaders.isNotEmpty()) {
+        if (
+          project.pklSettings.state.externalModuleReaders.isNotEmpty() ||
+            project.pklExternalReaderService.hasProvidedReaders()
+        ) {
           project.pklExternalReaderService.originalUri(viewProvider.virtualFile)?.let {
             return it.toString()
           }

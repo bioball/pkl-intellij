@@ -206,7 +206,8 @@ class PklModuleUriReference(uri: PklModuleUri, rangeInElement: TextRange) :
               ?.externalModuleReaders
           if (
             element.project.pklSettings.state.externalModuleReaders.isNotEmpty() ||
-              !projectReaders.isNullOrEmpty()
+              !projectReaders.isNullOrEmpty() ||
+              element.project.pklExternalReaderService.hasProvidedReaders()
           ) {
             add(element.project.pklExternalReaderService.modificationTracker)
           }
